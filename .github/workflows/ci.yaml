@@ -1,0 +1,289 @@
+name: Lint checks
+
+on: # yamllint disable-line rule:truthy
+  pull_request: {}
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Run unit tests
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Determine Go version
+        id: go_version
+        run: |
+          echo "version=$(go mod edit -json | jq -r '.Go')" >> $GITHUB_OUTPUT
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ steps.go_version.outputs.version }}
+
+      - name: Run tests with coverage
+        env:
+          GINKGO: go run github.com/onsi/ginkgo/v2/ginkgo
+          GINKGO_ARGS: --race --github-output --cover --coverprofile=coverage.out --output-dir=.
+        run: make test
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+        with:
+          use_oidc: true
+          flags: unit-tests
+          files: coverage.out
+          fail_ci_if_error: false
+
+  performance-tests:
+    name: Run performance tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Determine Go version
+        id: go_version
+        run: |
+          echo "version=$(go mod edit -json | jq -r '.Go')" >> $GITHUB_OUTPUT
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ steps.go_version.outputs.version }}
+
+      - uses: kubernetes-sigs/kwok@a0b1730f9ee1a4b41a43cd7945c04372ceb37c61 # main
+        with:
+          command: 'kwokctl'
+
+      - name: Set up kwokctl
+        uses: kubernetes-sigs/kwok@a0b1730f9ee1a4b41a43cd7945c04372ceb37c61 # main
+        with:
+          command: kwokctl
+
+      - name: Run performance tests
+        run: |
+          GINKGO="go run github.com/onsi/ginkgo/v2/ginkgo --github-output" make test-perf
+
+  acceptance:
+    name: Run acceptance tests
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - proxy: dumb-proxy
+          - proxy: smart-proxy
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Determine Go version
+        id: go_version
+        run: |
+          echo "version=$(go mod edit -json | jq -r '.Go')" >> $GITHUB_OUTPUT
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ steps.go_version.outputs.version }}
+
+      - name: Install pinned kind version
+        # Renovate updates KIND_VERSION automatically; only stable releases are proposed.
+        # If kind and node image are updated independently a version mismatch may cause
+        # cluster creation to fail, which CI will catch before merge.
+        run: |
+          # renovate: datasource=github-releases depName=kubernetes-sigs/kind
+          KIND_VERSION=v0.32.0
+          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Run tests
+        id: run_tests
+        env:
+          KIND_EXPERIMENTAL_PROVIDER: podman
+          IMAGE_BUILDER: podman
+          IMG: konflux-ci.dev/namespace-lister:pr-${{ github.event.pull_request.number }}
+          ENABLE_COVERAGE: "true"
+        run: |
+          echo "##[group] Preparing environment"
+            make -C "acceptance/test/${{ matrix.proxy }}" prepare
+          echo "##[endgroup]"
+          echo "##[group] Running tests"
+            make -C "acceptance/test/${{ matrix.proxy }}" test
+          echo "##[endgroup]"
+
+      # Dump cluster state before the coverage step touches the pods, so a failing
+      # acceptance run carries everything needed to diagnose it. Only runs on failure:
+      # green runs leave e2e-debug-logs/ absent and upload nothing.
+      - name: Collect debug logs
+        if: always() && steps.run_tests.outcome == 'failure'
+        continue-on-error: true
+        env:
+          KUBECONFIG: acceptance/test/${{ matrix.proxy }}/out/namespace-lister-admin.kcfg
+          PROXY: ${{ matrix.proxy }}
+        run: |
+          mkdir -p e2e-debug-logs
+
+          case "${PROXY}" in
+            dumb-proxy) proxy_selector='app=namespace-lister-proxy' ;;
+            smart-proxy) proxy_selector='app=namespace-lister-proxy-auth' ;;
+            *) proxy_selector='app=namespace-lister-proxy' ;;
+          esac
+
+          # Never fail the job over a diagnostic command: the cluster may not even exist
+          # if `make prepare` is what died.
+          dump() {
+            out="e2e-debug-logs/$1"
+            shift
+            echo "\$ $*" > "${out}"
+            "$@" >> "${out}" 2>&1 || true
+          }
+
+          dump pods-all.txt \
+            kubectl get pods -A -o wide
+          dump namespace-lister-logs.txt \
+            kubectl logs -n namespace-lister -l apps=namespace-lister --all-containers --tail=-1 --prefix
+          dump namespace-lister-logs-previous.txt \
+            kubectl logs -n namespace-lister -l apps=namespace-lister --all-containers --prefix --previous
+          dump namespace-lister-describe.txt \
+            kubectl describe pod -n namespace-lister -l apps=namespace-lister
+          dump proxy-logs.txt \
+            kubectl logs -n namespace-lister -l "${proxy_selector}" --all-containers --tail=-1 --prefix
+          dump proxy-describe.txt \
+            kubectl describe pod -n namespace-lister -l "${proxy_selector}"
+          dump events-namespace-lister.txt \
+            kubectl get events -n namespace-lister --sort-by=.lastTimestamp
+          dump events-acceptance-tests.txt \
+            kubectl get events -n acceptance-tests --sort-by=.lastTimestamp
+          dump serviceaccounts.txt \
+            kubectl get sa -n acceptance-tests -o yaml
+          dump rolebindings.txt \
+            kubectl get rolebindings -A -o yaml
+          dump clusterrolebindings.txt \
+            kubectl get clusterrolebindings -o yaml
+          dump namespaces.txt \
+            kubectl get namespaces -o yaml
+
+      - name: Upload debug logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: e2e-debug-logs-${{ matrix.proxy }}
+          path: e2e-debug-logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Collect e2e coverage
+        id: collect_e2e_coverage
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p coverage-output && chmod 777 coverage-output
+          cp "acceptance/test/${{ matrix.proxy }}/out/namespace-lister-admin.kcfg" /tmp/kubeconfig && chmod 644 /tmp/kubeconfig
+          podman run --rm \
+            --network host \
+            -v /tmp/kubeconfig:/kubeconfig:ro \
+            -v $PWD/coverage-output:/workspace/coverage-output \
+            -e KUBECONFIG=/kubeconfig \
+            quay.io/konflux-ci/konflux-devprod/coverport-cli@sha256:44c180e1e3a3521b1057f4e85723efef2eb2107a153c9c5e91dfdb0f5631e41d \
+            collect \
+              --namespace=namespace-lister \
+              --label-selector=apps=namespace-lister \
+              --test-name=e2e-tests \
+              --output=/workspace/coverage-output
+
+      - name: Upload e2e coverage to Codecov
+        if: steps.collect_e2e_coverage.outcome == 'success'
+        id: upload_e2e_coverage
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+        with:
+          use_oidc: true
+          flags: e2e-tests
+          directory: coverage-output
+          fail_ci_if_error: false
+
+
+  go-tidy:
+    name: Tidy go mod
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure go.mod is tidy
+        env:
+          SHA_FILE: ${{ runner.temp }}/go_mod_shas.txt"
+        run: |
+          # generate sha512 for go mod files
+          sha512sum go.mod go.sum > "${SHA_FILE}"
+
+          # run go mod tidy
+          go mod tidy -v
+
+          # check files were left untouched
+          sha512sum -c "${SHA_FILE}"
+          if [ "$?" != 0 ]; then
+            printf "please run go mod tidy to tidy the go.mod\n\n%s\n" "${output}"
+            exit 1
+          fi
+
+  lint-go:
+    name: Lint code
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: ./go.mod
+
+      - name: Determine golang-ci version
+        id: golangci_version
+        run: |
+          echo "version=$(grep 'GOLANGCI_LINT_VERSION ?=' Makefile | sed -e 's:GOLANGCI_LINT_VERSION ?= \(.*\):\1:' -)" \
+            >> $GITHUB_OUTPUT
+
+      - name: Lint with golang-ci
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ steps.golangci_version.outputs.version }}
+          args: --timeout=5m
+
+  lint-yaml:
+    name: Lint yaml manifests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install yamllint
+        run: |
+          pip install yamllint
+
+      - name: Checkout Git Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Lint with yamllint
+        run: make lint-yaml
