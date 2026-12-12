@@ -62,12 +62,12 @@ jobs:
         with:
           go-version: ${{ steps.go_version.outputs.version }}
 
-      - uses: kubernetes-sigs/kwok@a0b1730f9ee1a4b41a43cd7945c04372ceb37c61 # main
+      - uses: kubernetes-sigs/kwok@a5cb940b59fa22785dd2950c326a6e7b1ad6f00a # main
         with:
           command: 'kwokctl'
 
       - name: Set up kwokctl
-        uses: kubernetes-sigs/kwok@a0b1730f9ee1a4b41a43cd7945c04372ceb37c61 # main
+        uses: kubernetes-sigs/kwok@a5cb940b59fa22785dd2950c326a6e7b1ad6f00a # main
         with:
           command: kwokctl
 
