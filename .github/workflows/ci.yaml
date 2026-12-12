@@ -12,7 +12,7 @@ concurrency:
 jobs:
   unit-tests:
     name: Run unit tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       id-token: write
 
@@ -46,7 +46,7 @@ jobs:
 
   performance-tests:
     name: Run performance tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout Git Repository
@@ -77,7 +77,7 @@ jobs:
 
   acceptance:
     name: Run acceptance tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       id-token: write
     strategy:
@@ -220,7 +220,7 @@ jobs:
 
   go-tidy:
     name: Tidy go mod
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout Git Repository
@@ -250,7 +250,7 @@ jobs:
 
   lint-go:
     name: Lint code
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout Git Repository
@@ -275,7 +275,7 @@ jobs:
 
   lint-yaml:
     name: Lint yaml manifests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Install yamllint
